@@ -1,5 +1,6 @@
 package com.teatv.app.player
 
+import com.teatv.app.chat.points.PointsRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -16,7 +17,7 @@ data class QualityOption(
 
 object TwitchHls {
 
-    private val http = OkHttpClient()
+    private val http: OkHttpClient get() = PointsRepository.httpClient()
 
     fun masterUrl(login: String, tokenValue: String, signature: String): String =
         "https://usher.ttvnw.net/api/channel/hls/$login.m3u8" +

@@ -13,9 +13,12 @@ import androidx.lifecycle.viewModelScope
 import com.teatv.app.auth.FavoritesStore
 import com.teatv.app.auth.NotifyStore
 import com.teatv.app.auth.TokenStore
+import com.teatv.app.auth.TokenValidationResult
 import com.teatv.app.auth.TwitchApi
 import com.teatv.app.auth.TwitchAuth
 import com.teatv.app.auth.TwitchGql
+import com.teatv.app.auth.TwitchUnauthorizedException
+import com.teatv.app.auth.WebAuthCheck
 import com.teatv.app.auth.WebLoginActivity
 import com.teatv.app.chat.ChatClient
 import com.teatv.app.chat.MessageSplitter
@@ -308,6 +311,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         private set
     private var lastFollowActionTime: Long = 0
     private val followDebounceMs = 3000L // 3 секунды
+    private var pendingHomeRetry = false
+    private var lastSilentHelixRefreshAt = 0L
+    private var silentHelixPending = false
+    private val networkListener: () -> Unit = {
+        viewModelScope.launch {
+            delay(1_200L)
+            if (screen != Screen.Auth && tokenStore.hasWebSession && (pendingHomeRetry || streamers.isEmpty() || user == null)) {
+                loadHomeData()
+            }
+        }
+    }
     var botActive by mutableStateOf(false)
         private set
     var searchQuery by mutableStateOf("")
@@ -325,7 +339,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         favoriteEmotes = clientSettingsStore.getFavoriteEmotes()
         emoteCategoryOrder = clientSettingsStore.getEmoteCategoryOrder()
         emotes = emotes.copy(favorite = favoriteEmotes)
-        if (tokenStore.isLoggedIn) {
+        PointsRepository.addNetworkListener(networkListener)
+        if (tokenStore.isLoggedIn || (tokenStore.hasWebSession && !tokenStore.userId.isNullOrBlank())) {
             val savedId = tokenStore.userId
             if (!savedId.isNullOrBlank()) {
                 user = TwitchUser(
@@ -343,6 +358,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 // Временная проверка scopes токена
             }
         }
+    }
+
+    override fun onCleared() {
+        PointsRepository.removeNetworkListener(networkListener)
+        stopChat()
+        super.onCleared()
     }
 
     fun selectTab(t: MainTab) {
@@ -373,10 +394,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Возврат из фона: подобрать веб-вход или освежить баланс. */
     fun onForeground() {
         replySettings = replySettingsStore.load()
-        if (screen == Screen.Auth && tokenStore.isLoggedIn) {
+        if (screen == Screen.Auth && (tokenStore.isLoggedIn || (tokenStore.hasWebSession && !tokenStore.userId.isNullOrBlank()))) {
+            silentHelixPending = false
             screen = Screen.Home
             loadHomeData()
             return
+        }
+        if (screen != Screen.Auth && tokenStore.hasWebSession && (pendingHomeRetry || silentHelixPending || user == null)) {
+            silentHelixPending = false
+            loadHomeData()
         }
         if (currentStream != null) refreshPoints()
     }
@@ -527,12 +553,27 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun releaseLivePlayerBeforeVod() {
+        val app = getApplication<Application>()
+        app.sendBroadcast(Intent(TeaAudioService.ACTION_DISMISS).setPackage(app.packageName))
+        runCatching { app.stopService(Intent(app, TeaAudioService::class.java)) }
+        PlayerHolder.player?.let { p ->
+            runCatching {
+                p.stop()
+                p.release()
+            }
+        }
+        PlayerHolder.player = null
+        PlayerHolder.streamId = null
+        PlayerHolder.streamName = null
+        PlayerHolder.streamGame = null
+        PlayerHolder.streamAvatar = null
+        closeStream(resetScreen = false)
+    }
+
     fun openVod(video: ChannelVideo) {
-        if (currentStream != null) {
-            getApplication<Application>().sendBroadcast(
-                Intent(TeaAudioService.ACTION_DISMISS).setPackage(getApplication<Application>().packageName)
-            )
-            closeStream()
+        if (currentStream != null || PlayerHolder.player != null) {
+            releaseLivePlayerBeforeVod()
         }
         currentVodVideo = video
         currentVodClip = null
@@ -606,11 +647,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun openClip(clip: ChannelClip) {
-        if (currentStream != null) {
-            getApplication<Application>().sendBroadcast(
-                Intent(TeaAudioService.ACTION_DISMISS).setPackage(getApplication<Application>().packageName)
-            )
-            closeStream()
+        if (currentStream != null || PlayerHolder.player != null) {
+            releaseLivePlayerBeforeVod()
         }
         currentVodClip = clip
         currentVodVideo = null
@@ -1075,32 +1113,83 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         channelIsSubscribed = null
         screen = Screen.Channel
         viewModelScope.launch {
-            coroutineScope {
-                val meDeferred = async { repository.getProfile() }
-                val pageDeferred = async { repository.getChannelPage(userId) }
-                val videosDeferred = async { repository.getChannelVideos(userId) }
-                val clipsDeferred = async { repository.getChannelClips(userId) }
-                val followDeferred = async { repository.isFollowing(userId) }
-                val subDeferred = async { repository.isSubscribedTo(userId) }
+            try {
+                coroutineScope {
+                    val meDeferred = async {
+                        runCatching { repository.getProfile() }.getOrNull() ?: user ?: gql.currentUser()
+                    }
+                    val pageDeferred = async { runCatching { repository.getChannelPage(userId) }.getOrNull() }
+                    val videosDeferred = async { runCatching { repository.getChannelVideos(userId) }.getOrDefault(emptyList()) }
+                    val clipsDeferred = async { runCatching { repository.getChannelClips(userId) }.getOrDefault(emptyList()) }
+                    val followDeferred = async { runCatching { repository.isFollowing(userId) }.getOrNull() }
+                    val subDeferred = async { runCatching { repository.isSubscribedTo(userId) }.getOrDefault(false) }
 
-                val (profile, page, live) = pageDeferred.await()
-                val me = meDeferred.await()
-                val isOwn = profile.id == me.id
-
-                channelPageUser = profile
-                channelPageInfo = page
-                channelPageLive = live
-                channelIsOwn = isOwn
-                channelVideos = videosDeferred.await()
-                channelClips = clipsDeferred.await()
-                channelIsFollowed = if (isOwn) null else followDeferred.await()
-                channelIsSubscribed = if (isOwn) null else subDeferred.await()
-                channelNotifyEnabled = NotifyStore(getApplication()).isNotified(userId)
+                    val pageTriple = pageDeferred.await()
+                    val me = meDeferred.await()
+                    if (pageTriple != null) {
+                        val (profile, page, live) = pageTriple
+                        val isOwn = me != null && profile.id == me.id
+                        channelPageUser = profile
+                        channelPageInfo = page
+                        channelPageLive = live
+                        channelIsOwn = isOwn
+                        channelIsFollowed = if (isOwn) null else followDeferred.await()
+                        channelIsSubscribed = if (isOwn) null else subDeferred.await()
+                    } else {
+                        val isOwn = me != null && userId == me.id
+                        channelIsOwn = isOwn
+                        channelIsFollowed = if (isOwn) null else followDeferred.await()
+                        channelIsSubscribed = if (isOwn) null else subDeferred.await()
+                    }
+                    channelVideos = videosDeferred.await()
+                    channelClips = clipsDeferred.await()
+                    channelNotifyEnabled = NotifyStore(getApplication()).isNotified(userId)
+                }
+            } catch (e: Exception) {
+                Log.w("TeaTV-VM", "openChannel failed cleanly", e)
             }
         }
     }
 
-    /** Фолоу/анфолоу через Persisted Query (для страницы канала). */
+    private suspend fun performFollowMutation(
+        targetId: String,
+        follow: Boolean,
+        onApplied: (Boolean) -> Unit,
+        onRevert: () -> Unit = {}
+    ) {
+        try {
+            val res = gql.mutateFollow(targetId = targetId, follow = follow)
+            if (!res.ok) {
+                Log.w("TeaTV-GQL", "Follow mutation rejected: ${res.rawError}")
+                onRevert()
+                val msg = when {
+                    res.isAuthError -> "Сессия Twitch устарела — обновите вход"
+                    res.isIntegrityError -> "Twitch отклонил проверку клиента"
+                    else -> "Twitch отклонил действие"
+                }
+                Toast.makeText(getApplication(), msg, Toast.LENGTH_SHORT).show()
+                return
+            }
+            onApplied(follow)
+            repository.invalidateStreamers()
+            viewModelScope.launch {
+                val updated = try {
+                    repository.getFollowedStreamers(force = true)
+                } catch (_: Exception) {
+                    streamers
+                }
+                streamers = updated
+                val favIds = favoritesStore.allIds()
+                favorites = updated.filter { it.id in favIds }
+            }
+        } catch (e: Exception) {
+            Log.e("TeaTV-GQL", "Follow mutation failed", e)
+            onRevert()
+            Toast.makeText(getApplication(), "Ошибка сети", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    /** Фолоу/анфолоу через каскад GQL/Android/WebView (для страницы канала). */
     fun toggleChannelFollow() {
         val id = currentChannelId ?: return
 
@@ -1114,28 +1203,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
         val current = channelIsFollowed ?: return
         viewModelScope.launch {
-            try {
-                val variables = org.json.JSONObject().apply {
-                    put("input", org.json.JSONObject().apply {
-                        put("targetID", id)
-                    })
-                }
-
-                val opName = if (current) "FollowButton_UnfollowUser" else "FollowButton_FollowUser"
-                val response = gql.executePersistedMutation(opName, variables)
-
-                if (response.contains("\"errors\"")) {
-                    Log.w("TeaTV-GQL", "Channel mutation rejected: ${response.take(300)}")
-                    channelIsFollowed = current // Откатываем состояние
-                    Toast.makeText(getApplication(), "Twitch отклонил действие", Toast.LENGTH_SHORT).show()
-                } else {
-                    channelIsFollowed = !current
-                }
-            } catch (e: Exception) {
-                Log.e("TeaTV-GQL", "Channel mutation failed", e)
-                channelIsFollowed = current // Откатываем состояние
-                Toast.makeText(getApplication(), "Ошибка сети", Toast.LENGTH_SHORT).show()
-            }
+            performFollowMutation(
+                targetId = id,
+                follow = !current,
+                onApplied = { newState -> channelIsFollowed = newState },
+                onRevert = { channelIsFollowed = current }
+            )
         }
     }
 
@@ -1283,45 +1356,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 return@launch
             }
 
-            try {
-                val variables = org.json.JSONObject().apply {
-                    put("input", org.json.JSONObject().apply {
-                        put("targetID", t.id)
-                    })
-                }
-
-                val opName = if (isCurrentlyFollowing) "FollowButton_UnfollowUser" else "FollowButton_FollowUser"
-                val response = gql.executePersistedMutation(opName, variables)
-
-                if (response.contains("\"errors\"")) {
-                    Log.w("TeaTV-GQL", "Mutation rejected: ${response.take(300)}")
-
-                    // Проверяем, не ошибка ли это PersistedQueryNotFound (нужен новый хэш)
-                    if (response.contains("PersistedQueryNotFound")) {
-                        val hashMatch = Regex("\"sha256Hash\":\"([a-f0-9]+)\"").find(response)
-                        if (hashMatch != null) {
-                            Log.e("TeaTV-GQL", "Need new hash for $opName: ${hashMatch.groupValues[1]}")
-                            Toast.makeText(getApplication(), "Обнови хэш в TwitchPersistedQueries", Toast.LENGTH_LONG).show()
-                        }
-                    } else {
-                        Toast.makeText(getApplication(), "Twitch отклонил действие", Toast.LENGTH_SHORT).show()
-                    }
-                } else {
-                    // Успех: инвертируем состояние и обновляем кэш
-                    targetFollowed = !isCurrentlyFollowing
-                    repository.invalidateStreamers()
-                    launch {
-                        streamers = try {
-                            repository.getFollowedStreamers(force = true)
-                        } catch (_: Exception) {
-                            streamers
-                        }
-                    }
-                }
-            } catch (e: Exception) {
-                Log.e("TeaTV-GQL", "Mutation failed", e)
-                Toast.makeText(getApplication(), "Ошибка сети", Toast.LENGTH_SHORT).show()
-            }
+            performFollowMutation(
+                targetId = t.id,
+                follow = !isCurrentlyFollowing,
+                onApplied = { newState -> targetFollowed = newState }
+            )
         }
     }
 
@@ -1423,11 +1462,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     (enrichedSubs + enrichedMine).distinctBy { it.code }
                 }
                 val chan = async {
-                    val list = api.getChannelEmotes(t.id, token)
+                    val list = runCatching { api.getChannelEmotes(t.id, token) }.getOrDefault(emptyList())
                     list.map { it.copy(channelName = t.name) }
                 }
                 val glob = async {
-                    globalTwitchEmotesCache ?: api.getGlobalEmotes(token).also { globalTwitchEmotesCache = it }
+                    globalTwitchEmotesCache?.takeIf { it.isNotEmpty() }
+                        ?: runCatching { api.getGlobalEmotes(token) }.getOrDefault(emptyList())
+                            .also { if (it.isNotEmpty()) globalTwitchEmotesCache = it }
                 }
                 val s7c = async { EmoteRepository.sevenTvChannel(t.id) }
                 val s7g = async { EmoteRepository.sevenTvGlobal() }
@@ -2252,8 +2293,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private fun loadBadges(t: StreamerItem) {
         viewModelScope.launch {
             val token = tokenStore.helixToken ?: return@launch
-            val globalBadges = globalBadgesCache ?: api.getGlobalBadges(token).also { globalBadgesCache = it }
-            badgeMap = (api.getChannelBadges(t.id, token) + globalBadges).toMap()
+            val globalBadges = globalBadgesCache?.takeIf { it.isNotEmpty() }
+                ?: runCatching { api.getGlobalBadges(token) }.getOrDefault(emptyList())
+                    .also { if (it.isNotEmpty()) globalBadgesCache = it }
+            val channelBadges = runCatching { api.getChannelBadges(t.id, token) }.getOrDefault(emptyList())
+            badgeMap = (channelBadges + globalBadges).toMap()
         }
     }
 
@@ -2268,6 +2312,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val ctx = getApplication<Application>()
             ctx.sendBroadcast(Intent(TeaAudioService.ACTION_DISMISS).setPackage(ctx.packageName))
         }
+        pendingHomeRetry = false
         tokenStore.clear(getApplication())
         repository.invalidateAll()
         PointsFarmer.stopAll()
@@ -2283,49 +2328,125 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         screen = Screen.Auth
     }
 
+    private fun trySilentHelixRefresh() {
+        val now = System.currentTimeMillis()
+        if (now - lastSilentHelixRefreshAt < 5 * 60 * 1000L) return
+        if (screen != Screen.Home || currentStream != null) return
+        lastSilentHelixRefreshAt = now
+        silentHelixPending = true
+        val app = getApplication<Application>()
+        app.startActivity(
+            Intent(app, WebLoginActivity::class.java)
+                .putExtra(WebLoginActivity.EXTRA_SILENT_REFRESH, true)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+    }
+
     private fun loadHomeData() {
         viewModelScope.launch {
-            user = try {
-                gql.currentUser() ?: repository.getProfile()
-            } catch (e: Exception) {
-                Log.e("TeaTV-VM", "profile exception", e)
-                null
+            val (gqlUser, webStatus) = gql.currentUserWithStatus()
+            var activeUser: TwitchUser? = gqlUser
+            var helixUnauthorized = false
+            var helixNetworkFailure = false
+
+            if (activeUser == null) {
+                try {
+                    activeUser = repository.getProfile()
+                } catch (_: TwitchUnauthorizedException) {
+                    helixUnauthorized = true
+                } catch (e: Exception) {
+                    Log.w("TeaTV-VM", "helix profile exception", e)
+                    helixNetworkFailure = true
+                }
             }
-            if (user == null) {
-                Log.e(
-                    "TeaTV-VM",
-                    "profile null -> auth; token len=${tokenStore.accessToken?.length}," +
-                            " apiCid=${api.clientId}"
-                )
-                tokenStore.clear(getApplication())
-                repository.invalidateAll()
-                screen = Screen.Auth
+
+            if (activeUser == null) {
+                val helixTok = tokenStore.helixToken.orEmpty()
+                val helixState = if (helixUnauthorized || helixTok.isBlank()) {
+                    if (helixTok.isBlank()) TokenValidationResult.Unauthorized
+                    else api.validateToken(helixTok)
+                } else if (helixNetworkFailure) {
+                    api.validateToken(helixTok)
+                } else {
+                    TokenValidationResult.NetworkError
+                }
+
+                // Сбрасываем аккаунт ТОЛЬКО если оба токена явно отозваны/невалидны (401 / Unauthenticated),
+                // никогда — при падении VPN, DNS или временном сбое сети.
+                val bothRevoked = webStatus == WebAuthCheck.Unauthenticated &&
+                        helixState == TokenValidationResult.Unauthorized
+
+                if (bothRevoked) {
+                    Log.e(
+                        "TeaTV-VM",
+                        "session explicitly revoked -> auth; webLen=${tokenStore.accessToken?.length}, helixLen=${helixTok.length}"
+                    )
+                    pendingHomeRetry = false
+                    tokenStore.clear(getApplication())
+                    repository.invalidateAll()
+                    screen = Screen.Auth
+                    return@launch
+                }
+
+                Log.w("TeaTV-VM", "Transient failure loading profile (web=$webStatus, helix=$helixState); keeping session")
+                pendingHomeRetry = true
+                if (user == null && !tokenStore.userId.isNullOrBlank()) {
+                    user = TwitchUser(
+                        id = tokenStore.userId.orEmpty(),
+                        login = tokenStore.userLogin.orEmpty(),
+                        displayName = tokenStore.userDisplayName ?: tokenStore.userLogin.orEmpty(),
+                        avatarUrl = ""
+                    )
+                }
                 return@launch
             }
-            tokenStore.userId = user?.id
-            tokenStore.userLogin = user?.login
-            tokenStore.userDisplayName = user?.displayName
+
+            pendingHomeRetry = false
+            user = activeUser
+            tokenStore.userId = activeUser.id
+            tokenStore.userLogin = activeUser.login
+            tokenStore.userDisplayName = activeUser.displayName
+
+            // Проверим helixToken в фоне при активной веб-куке — если он протух (401), тихо обновим без повторного ввода 2FA
+            if (webStatus == WebAuthCheck.Valid) {
+                launch {
+                    val hTok = tokenStore.helixToken.orEmpty()
+                    if (hTok.isBlank() || api.validateToken(hTok) == TokenValidationResult.Unauthorized) {
+                        Log.w("TeaTV-VM", "Helix token expired while web cookie alive -> silent refresh")
+                        trySilentHelixRefresh()
+                    }
+                }
+            }
+
             // Оптимизация подгрузки: параллельная загрузка всех данных пачкой
             val channelDeferred = async {
-                try { repository.getMyChannel() } catch (_: Exception) { null }
+                try { repository.getMyChannel() } catch (_: Exception) { channel }
             }
             val streamersDeferred = async {
-                try { repository.getFollowedStreamers() } catch (_: Exception) { emptyList() }
+                try {
+                    repository.getFollowedStreamers() to true
+                } catch (e: Exception) {
+                    Log.w("TeaTV-VM", "getFollowedStreamers failed cleanly", e)
+                    pendingHomeRetry = true
+                    streamers to false
+                }
             }
             val categoriesDeferred = async {
-                try { repository.getFollowedCategories() } catch (_: Exception) { emptyList() }
+                try { repository.getFollowedCategories() } catch (_: Exception) { categories }
             }
 
             val newChannel = channelDeferred.await()
-            val newStreamers = streamersDeferred.await()
+            val (newStreamers, streamersLoadedOk) = streamersDeferred.await()
             val newCategories = categoriesDeferred.await()
             val favIds = favoritesStore.allIds()
             val newFavorites = newStreamers.filter { it.id in favIds }
 
-            // Разовое, плавное обновление состояния в один кадр без ступенчатых скачков интерфейса
+            // Разовое, плавное обновление состояния в один кадр без затирания кэша при сбое
             channel = newChannel
-            streamers = newStreamers
-            favorites = newFavorites
+            if (streamersLoadedOk || streamers.isEmpty()) {
+                streamers = newStreamers
+                favorites = newFavorites
+            }
             categories = newCategories
         }
     }

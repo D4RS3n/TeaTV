@@ -24,12 +24,12 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -71,6 +71,7 @@ import com.teatv.app.ui.theme.TeaColors
 import com.teatv.app.ui.screens.chat.ChatPanel
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
@@ -196,6 +197,7 @@ fun StreamScreen(
     var showSettings by remember { mutableStateOf(false) }
     var showLeftDrawer by remember { mutableStateOf(false) }
     var showRightDrawer by remember { mutableStateOf(false) }
+    var isEmoteDockOpen by remember { mutableStateOf(false) }
     var fullscreen by remember { mutableStateOf(false) }
     var playing by remember { mutableStateOf(PlayerHolder.player?.playWhenReady ?: true) }
     val scope = rememberCoroutineScope()
@@ -454,7 +456,6 @@ fun StreamScreen(
                 else Modifier
                     .statusBarsPadding()
                     .navigationBarsPadding()
-                    .imePadding()
             )
     ) {
         var swipeOffsetY by remember { mutableFloatStateOf(0f) }
@@ -562,51 +563,19 @@ fun StreamScreen(
                 onHidePinnedMessage = onHidePinnedMessage,
                 onUnpinMessage = onUnpinMessage,
                 onUserClick = onUserClick,
+                onBottomPanelVisibilityChange = { isEmoteDockOpen = it },
                 modifier = Modifier.weight(1f)
             )
         }
     }
 
-    // Если активен режим модератора: аккуратные маркеры шторок по краям экрана
-    val isKeyboardOpen = WindowInsets.ime.getBottom(density) > 0
-    if (isModerator && !useFull && !isKeyboardOpen) {
-        // Левый маркер (Шторка чаттера и режимов)
-        Box(
-            modifier = Modifier
-                .align(Alignment.CenterStart)
-                .offset(y = 40.dp)
-                .clip(RoundedCornerShape(topEnd = 12.dp, bottomEnd = 12.dp))
-                .background(TeaColors.Surface.copy(alpha = 0.9f))
-                .border(1.dp, TeaColors.Accent.copy(alpha = 0.6f), RoundedCornerShape(topEnd = 12.dp, bottomEnd = 12.dp))
-                .clickable { showLeftDrawer = true }
-                .padding(horizontal = 6.dp, vertical = 10.dp)
-        ) {
-            Icon(
-                painter = painterResource(R.drawable.ic_shield),
-                contentDescription = "Шторка чаттера",
-                tint = TeaColors.Accent,
-                modifier = Modifier.size(18.dp)
-            )
-        }
-
-        // Правый маркер (Шторка модераторского инструментария)
-        Box(
-            modifier = Modifier
-                .align(Alignment.CenterEnd)
-                .offset(y = 40.dp)
-                .clip(RoundedCornerShape(topStart = 12.dp, bottomStart = 12.dp))
-                .background(TeaColors.Surface.copy(alpha = 0.9f))
-                .border(1.dp, TeaColors.Accent.copy(alpha = 0.6f), RoundedCornerShape(topStart = 12.dp, bottomStart = 12.dp))
-                .clickable { showRightDrawer = true }
-                .padding(horizontal = 6.dp, vertical = 10.dp)
-        ) {
-            Icon(
-                painter = painterResource(R.drawable.tab_tools),
-                contentDescription = "Модерский инструментарий",
-                tint = TeaColors.Accent,
-                modifier = Modifier.size(18.dp)
-            )
-        }
+    // Если активен режим модератора: аккуратные маркеры шторок по краям экрана (изолированы от IME-перерисовок)
+    if (isModerator && !useFull) {
+        ModDrawerEdgeMarkers(
+            isBottomDockOpen = isEmoteDockOpen,
+            onOpenLeft = { showLeftDrawer = true },
+            onOpenRight = { showRightDrawer = true }
+        )
     }
 
     // Левая шторка: Чаттер и режимы канала
@@ -733,5 +702,57 @@ private suspend fun loadAvatarBitmap(url: String, sizePx: Int): Bitmap? = withCo
         }
     } catch (_: Exception) {
         null
+    }
+}
+
+@Composable
+private fun BoxScope.ModDrawerEdgeMarkers(
+    isBottomDockOpen: Boolean,
+    onOpenLeft: () -> Unit,
+    onOpenRight: () -> Unit
+) {
+    val density = LocalDensity.current
+    val ime = WindowInsets.ime
+    val isKeyboardOpen by remember(ime, density) {
+        derivedStateOf { ime.getBottom(density) > 0 }
+    }
+    if (isKeyboardOpen || isBottomDockOpen) return
+
+    // Левый маркер (Шторка чаттера и режимов)
+    Box(
+        modifier = Modifier
+            .align(Alignment.CenterStart)
+            .offset(y = 40.dp)
+            .clip(RoundedCornerShape(topEnd = 12.dp, bottomEnd = 12.dp))
+            .background(TeaColors.Surface.copy(alpha = 0.9f))
+            .border(1.dp, TeaColors.Accent.copy(alpha = 0.6f), RoundedCornerShape(topEnd = 12.dp, bottomEnd = 12.dp))
+            .clickable { onOpenLeft() }
+            .padding(horizontal = 6.dp, vertical = 10.dp)
+    ) {
+        Icon(
+            painter = painterResource(R.drawable.ic_shield),
+            contentDescription = "Шторка чаттера",
+            tint = TeaColors.Accent,
+            modifier = Modifier.size(18.dp)
+        )
+    }
+
+    // Правый маркер (Шторка модераторского инструментария)
+    Box(
+        modifier = Modifier
+            .align(Alignment.CenterEnd)
+            .offset(y = 40.dp)
+            .clip(RoundedCornerShape(topStart = 12.dp, bottomStart = 12.dp))
+            .background(TeaColors.Surface.copy(alpha = 0.9f))
+            .border(1.dp, TeaColors.Accent.copy(alpha = 0.6f), RoundedCornerShape(topStart = 12.dp, bottomStart = 12.dp))
+            .clickable { onOpenRight() }
+            .padding(horizontal = 6.dp, vertical = 10.dp)
+    ) {
+        Icon(
+            painter = painterResource(R.drawable.tab_tools),
+            contentDescription = "Модерский инструментарий",
+            tint = TeaColors.Accent,
+            modifier = Modifier.size(18.dp)
+        )
     }
 }

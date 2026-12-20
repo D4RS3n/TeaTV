@@ -10,6 +10,8 @@ import android.os.SystemClock
 import android.text.Editable
 import android.text.Spanned
 import android.text.style.ReplacementSpan
+import android.view.inputmethod.BaseInputConnection
+import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import coil.Coil
 import coil.request.ImageRequest
@@ -105,8 +107,17 @@ fun insertEmoteIntoEditText(
     context: Context
 ) {
     val editable = editText.text ?: return
-    val start = editText.selectionStart.coerceAtLeast(0)
-    val end = editText.selectionEnd.coerceAtLeast(start)
+    val hadComposing = editable.getSpans(0, editable.length, Any::class.java).any {
+        (editable.getSpanFlags(it) and Spanned.SPAN_COMPOSING) != 0
+    }
+    if (hadComposing) {
+        BaseInputConnection.removeComposingSpans(editable)
+    }
+
+    val rawStart = editText.selectionStart.coerceAtLeast(0)
+    val rawEnd = editText.selectionEnd.coerceAtLeast(rawStart)
+    val start = rawStart.coerceIn(0, editable.length)
+    val end = rawEnd.coerceIn(start, editable.length)
 
     // Если перед курсором нет пробела (и курсор не в начале строки) — добавляем пробел перед смайликом
     val needsLeadingSpace = start > 0 && editable[start - 1] != ' '
@@ -120,9 +131,10 @@ fun insertEmoteIntoEditText(
 
     editable.replace(start, end, insertString)
 
-    // Базовый размер смайлика в строке набора — 22dp
+    // Подбираем размер смайлика под строку текста (~19dp), чтобы высота EditText и курсор не скакали
     val density = context.resources.displayMetrics.density
-    val sizePx = (22 * density).roundToInt().coerceAtLeast(16)
+    val sizePx = (editText.textSize * 1.35f).roundToInt()
+        .coerceIn((16 * density).roundToInt(), (20 * density).roundToInt())
     val placeholder = ColorDrawable(android.graphics.Color.TRANSPARENT).apply {
         setBounds(0, 0, sizePx, sizePx)
     }
@@ -136,15 +148,19 @@ fun insertEmoteIntoEditText(
 
     editable.setSpan(span, tokenStart, tokenEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
     editText.setSelection((tokenEnd + suffix.length).coerceAtMost(editable.length))
+    if (hadComposing) {
+        (context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager)
+            ?.restartInput(editText)
+    }
     editText.post {
         editText.bringPointIntoView(editText.selectionEnd)
     }
 
-    // Асинхронно загружаем изображение смайлика через Coil
+    // Используем тот же размер (128x128), что и в EmotePanel — мгновенное попадание в кэш Coil
     val imageLoader = Coil.imageLoader(context)
     val request = ImageRequest.Builder(context)
         .data(emote.url)
-        .size(sizePx, sizePx)
+        .size(128, 128)
         .target(
             onSuccess = { resultDrawable ->
                 resultDrawable.setBounds(0, 0, sizePx, sizePx)
@@ -152,7 +168,7 @@ fun insertEmoteIntoEditText(
                 if (resultDrawable is Animatable) {
                     resultDrawable.callback = object : Drawable.Callback {
                         override fun invalidateDrawable(who: Drawable) {
-                            editText.invalidate()
+                            editText.postInvalidate()
                         }
                         override fun scheduleDrawable(who: Drawable, what: Runnable, `when`: Long) {
                             editText.postDelayed(what, `when` - SystemClock.uptimeMillis())
@@ -163,7 +179,15 @@ fun insertEmoteIntoEditText(
                     }
                     resultDrawable.start()
                 }
-                editText.invalidate()
+                val ed = editText.text
+                if (ed != null) {
+                    val s = ed.getSpanStart(span)
+                    val e = ed.getSpanEnd(span)
+                    if (s >= 0 && e > s) {
+                        ed.setSpan(span, s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    }
+                }
+                editText.postInvalidate()
             }
         )
         .build()

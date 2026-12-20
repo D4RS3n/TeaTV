@@ -1,186 +1,91 @@
 package com.teatv.app.ui.screens.chat
 
 import android.content.Context
-
+import android.os.SystemClock
 import android.text.InputFilter
-
 import android.text.InputType
-
 import android.util.TypedValue
-
+import android.view.Gravity
 import android.view.KeyEvent
-
+import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
-
-import android.view.inputmethod.InputMethodManager
-
-import android.widget.EditText
-
-import android.text.TextWatcher
-
-import android.text.Selection
-
 import android.view.inputmethod.InputConnection
-
 import android.view.inputmethod.InputConnectionWrapper
-
-import androidx.compose.ui.viewinterop.AndroidView
-
-import androidx.core.widget.doAfterTextChanged
-
-import androidx.compose.ui.graphics.toArgb
-
-import androidx.compose.foundation.background
-
-import androidx.compose.foundation.border
-
-import androidx.compose.foundation.horizontalScroll
-
-import androidx.compose.foundation.rememberScrollState
-
-import androidx.compose.foundation.layout.Arrangement
-
-import androidx.compose.ui.layout.ContentScale
-
-import coil.compose.AsyncImage
-
-import coil.request.ImageRequest
-
-import androidx.compose.ui.platform.LocalContext
-
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
+import android.text.TextWatcher
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
-
-import androidx.compose.animation.fadeIn
-
-import androidx.compose.animation.fadeOut
-
-import androidx.compose.animation.slideInVertically
-
-import androidx.compose.animation.slideOutVertically
-
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.expandVertically
-
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
-
-import androidx.compose.foundation.lazy.LazyRow
-
-import com.teatv.app.settings.ClientSettingsStore
-
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-
-import androidx.compose.foundation.layout.Spacer
-
-import androidx.compose.foundation.layout.width
-
-import androidx.compose.runtime.derivedStateOf
-
-import androidx.compose.runtime.rememberCoroutineScope
-
-import kotlinx.coroutines.delay
-
-import kotlinx.coroutines.launch
-
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-
 import androidx.compose.foundation.gestures.detectTapGestures
-
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-
-import androidx.compose.foundation.layout.defaultMinSize
-
 import androidx.compose.foundation.layout.Column
-
 import androidx.compose.foundation.layout.Row
-
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
-
 import androidx.compose.foundation.layout.fillMaxWidth
-
 import androidx.compose.foundation.layout.height
-
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.offset
-
 import androidx.compose.foundation.layout.padding
-
 import androidx.compose.foundation.layout.size
-
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-
 import androidx.compose.foundation.lazy.rememberLazyListState
-
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-
-import androidx.compose.foundation.text.BasicTextField
-
-import androidx.compose.foundation.text.KeyboardActions
-
-import androidx.compose.foundation.text.KeyboardOptions
-
 import androidx.compose.material3.Icon
-
 import androidx.compose.material3.IconButton
-
 import androidx.compose.material3.Text
-
 import androidx.compose.runtime.Composable
-
 import androidx.compose.runtime.LaunchedEffect
-
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-
 import androidx.compose.runtime.mutableFloatStateOf
-
 import androidx.compose.runtime.mutableStateOf
-
 import androidx.compose.runtime.remember
-
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-
 import androidx.compose.ui.Alignment
-
 import androidx.compose.ui.Modifier
-
 import androidx.compose.ui.draw.alpha
-
 import androidx.compose.ui.draw.clip
-
 import androidx.compose.ui.graphics.Brush
-
 import androidx.compose.ui.graphics.Color
-
-import androidx.compose.ui.graphics.SolidColor
-
 import androidx.compose.ui.graphics.graphicsLayer
-
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-
 import androidx.compose.ui.input.pointer.pointerInput
-
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-
-import androidx.compose.ui.platform.LocalFocusManager
-
-import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-
 import androidx.compose.ui.platform.LocalHapticFeedback
-
 import androidx.compose.ui.res.painterResource
-
-import androidx.compose.ui.text.TextStyle
-
 import androidx.compose.ui.text.font.FontWeight
-
-import androidx.compose.ui.text.input.ImeAction
-
-import androidx.compose.ui.text.input.KeyboardCapitalization
-
 import androidx.compose.ui.unit.IntOffset
-
 import androidx.compose.ui.unit.dp
-
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.teatv.app.settings.ClientSettingsStore
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 import com.teatv.app.R
 
@@ -297,7 +202,9 @@ fun ChatPanel(
 
     onUnpinMessage: () -> Unit = {},
 
-    onUserClick: ((ChatMessage) -> Unit)? = null
+    onUserClick: ((ChatMessage) -> Unit)? = null,
+
+    onBottomPanelVisibilityChange: (Boolean) -> Unit = {}
 
 ) {
 
@@ -306,6 +213,12 @@ fun ChatPanel(
     var hasInputText by remember { mutableStateOf(false) }
 
     var showEmotes by remember { mutableStateOf(false) }
+
+    var switchingToKeyboard by remember { mutableStateOf(false) }
+
+    LaunchedEffect(showEmotes) {
+        onBottomPanelVisibilityChange(showEmotes)
+    }
 
     var showPoints by remember { mutableStateOf(false) }
 
@@ -369,6 +282,11 @@ fun ChatPanel(
 
     var autoScroll by remember { mutableStateOf(true) }
 
+    BackHandler(enabled = showEmotes) {
+        switchingToKeyboard = false
+        showEmotes = false
+    }
+
     val performSend = {
 
         editTextInstance?.let { et ->
@@ -402,6 +320,11 @@ fun ChatPanel(
                 val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
 
                 imm?.hideSoftInputFromWindow(et.windowToken, 0)
+
+                if (!keepEmotePanelOpen) {
+                    switchingToKeyboard = false
+                    showEmotes = false
+                }
 
                 et.clearFocus()
 
@@ -517,7 +440,11 @@ fun ChatPanel(
 
         val lastMessageId = messages.lastOrNull()?.id
 
-        LaunchedEffect(lastMessageId) {
+        val viewportHeightPx by remember {
+            derivedStateOf { listState.layoutInfo.viewportSize.height }
+        }
+
+        LaunchedEffect(lastMessageId, viewportHeightPx) {
 
             if (messages.isNotEmpty() && autoScroll) {
 
@@ -771,11 +698,16 @@ fun ChatPanel(
                                     .background(TeaColors.Surface)
                                     .border(1.dp, TeaColors.Accent.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
                                     .clickable {
-                                        editTextInstance?.setText("${cmd.name} ")
-                                        val newLen = cmd.name.length + 1
-                                        editTextInstance?.setSelection(newLen)
-                                        currentInputText = "${cmd.name} "
-                                        inputCursorPos = newLen
+                                        editTextInstance?.let { et ->
+                                            et.editableText?.let { BaseInputConnection.removeComposingSpans(it) }
+                                            et.setText("${cmd.name} ")
+                                            val newLen = cmd.name.length + 1
+                                            et.setSelection(newLen)
+                                            currentInputText = "${cmd.name} "
+                                            inputCursorPos = newLen
+                                            (context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager)
+                                                ?.restartInput(et)
+                                        }
                                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                     }
                                     .padding(horizontal = 8.dp, vertical = 4.dp),
@@ -796,8 +728,13 @@ fun ChatPanel(
                                     .background(TeaColors.Surface)
                                     .border(1.dp, TeaColors.Accent.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
                                     .clickable {
-                                        val cur = editTextInstance?.text
-                                        if (cur != null) {
+                                        val et = editTextInstance
+                                        val cur = et?.text
+                                        if (et != null && cur != null) {
+                                            val hadComposing = cur.getSpans(0, cur.length, Any::class.java).any {
+                                                (cur.getSpanFlags(it) and android.text.Spanned.SPAN_COMPOSING) != 0
+                                            }
+                                            if (hadComposing) BaseInputConnection.removeComposingSpans(cur)
                                             val safeLen = inputCursorPos.coerceIn(0, cur.length)
                                             val prefix = cur.toString().take(safeLen)
                                             val lastAt = prefix.lastIndexOf('@')
@@ -806,9 +743,13 @@ fun ChatPanel(
                                                 val replaceWith = "@$username "
                                                 cur.replace(lastAt, lastAt + 1 + queryLen, replaceWith)
                                                 val newPos = (lastAt + replaceWith.length).coerceIn(0, cur.length)
-                                                editTextInstance?.setSelection(newPos)
+                                                et.setSelection(newPos)
                                                 currentInputText = cur.toString()
                                                 inputCursorPos = newPos
+                                                if (hadComposing) {
+                                                    (context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager)
+                                                        ?.restartInput(et)
+                                                }
                                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                             }
                                         }
@@ -834,7 +775,9 @@ fun ChatPanel(
 
                     .padding(horizontal = 10.dp, vertical = 6.dp)
 
-                    .height(40.dp)
+                    .defaultMinSize(minHeight = 42.dp)
+
+                    .heightIn(max = 112.dp)
 
                     .background(
 
@@ -852,28 +795,25 @@ fun ChatPanel(
 
                         ),
 
-                        RoundedCornerShape(20.dp)
+                        RoundedCornerShape(21.dp)
 
                     )
 
-                    .padding(start = 14.dp, end = 4.dp)
+                    .padding(start = 12.dp, end = 6.dp, top = 4.dp, bottom = 4.dp)
 
             ) {
 
                 if (points != null && points.rewards.isNotEmpty()) {
 
-                    IconButton(
-
-                        onClick = {
-
-                            showPoints = true
-
-                            onRefreshPoints()
-
-                        },
-
-                        modifier = Modifier.size(28.dp)
-
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .clickable {
+                                showPoints = true
+                                onRefreshPoints()
+                            },
+                        contentAlignment = Alignment.Center
                     ) {
 
                         PointIcon(points.iconUrl, 20)
@@ -888,107 +828,154 @@ fun ChatPanel(
 
                         .weight(1f)
 
-                        .padding(horizontal = 4.dp),
+                        .padding(horizontal = 6.dp),
 
                     factory = { ctx ->
 
+                        val d = ctx.resources.displayMetrics.density
+
                         object : EditText(ctx) {
+
+                            private var inImeEdit = false
+                            private var imeBatchDepth = 0
+                            private var lastKnownTextLen = 0
+                            private var lastUserMoveAt = 0L
+                            private var lastUserMovePos = -1
+                            private var lastUserGuardAt = 0L
 
                             override fun onSelectionChanged(selStart: Int, selEnd: Int) {
                                 super.onSelectionChanged(selStart, selEnd)
-                                inputCursorPos = selStart
-                            }
-
-                            override fun getSelectionStart(): Int {
-
-                                val start = super.getSelectionStart()
-
-                                val end = super.getSelectionEnd()
-
-                                if (start != end) {
-
-                                    val t = text
-
-                                    if (t is android.text.Spanned) {
-
-                                        val spans = t.getSpans(start, end, Any::class.java)
-
-                                        val isComposing = spans.any { span ->
-
-                                            (t.getSpanFlags(span) and android.text.Spanned.SPAN_COMPOSING) != 0
-
-                                        }
-
-                                        if (isComposing) {
-
-                                            return end
-
-                                        }
-
-                                    }
-
+                                val curLen = text?.length ?: 0
+                                if (!inImeEdit && imeBatchDepth == 0 && curLen == lastKnownTextLen && selStart >= 0 && selStart == selEnd) {
+                                    // Защита от автопрыжка клавиатур (например, Microsoft SwiftKey)
+                                    // в конец слова сразу после ручного тапа или перетаскивания каретки.
+                                    lastUserMoveAt = SystemClock.uptimeMillis()
+                                    lastUserMovePos = selStart
                                 }
-
-                                return start
-
+                                lastKnownTextLen = curLen
+                                if (selStart >= 0 && inputCursorPos != selStart) {
+                                    inputCursorPos = selStart
+                                }
                             }
 
                             override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
                                 val outer = this
-
                                 val conn = super.onCreateInputConnection(outAttrs) ?: return null
-
+                                outAttrs.imeOptions = outAttrs.imeOptions and EditorInfo.IME_FLAG_NO_ENTER_ACTION.inv()
                                 return object : InputConnectionWrapper(conn, false) {
-
-                                    override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
-
-                                        val res = super.setComposingText(text, newCursorPosition)
-
-                                        val editable = outer.text
-
-                                        if (editable is android.text.Spannable && editable.isNotEmpty()) {
-
-                                            val spans = editable.getSpans(0, editable.length, Any::class.java)
-
-                                            for (span in spans) {
-
-                                                if ((editable.getSpanFlags(span) and android.text.Spanned.SPAN_COMPOSING) != 0) {
-
-                                                    val cEnd = editable.getSpanEnd(span)
-
-                                                    if (cEnd in 0..editable.length) {
-
-                                                        Selection.setSelection(editable, cEnd)
-
-                                                    }
-
-                                                    break
-
-                                                }
-
-                                            }
-
+                                    private inline fun <T> runImeEdit(block: () -> T): T {
+                                        lastUserMoveAt = 0L
+                                        lastUserGuardAt = 0L
+                                        inImeEdit = true
+                                        return try {
+                                            block()
+                                        } finally {
+                                            inImeEdit = false
+                                            lastKnownTextLen = outer.text?.length ?: 0
                                         }
-
-                                        return res
-
                                     }
 
-                                }
+                                    override fun beginBatchEdit(): Boolean {
+                                        imeBatchDepth++
+                                        return super.beginBatchEdit()
+                                    }
 
+                                    override fun endBatchEdit(): Boolean {
+                                        return try {
+                                            super.endBatchEdit()
+                                        } finally {
+                                            if (imeBatchDepth > 0) imeBatchDepth--
+                                            lastKnownTextLen = outer.text?.length ?: 0
+                                        }
+                                    }
+
+                                    override fun finishComposingText(): Boolean {
+                                        inImeEdit = true
+                                        return try {
+                                            super.finishComposingText()
+                                        } finally {
+                                            inImeEdit = false
+                                        }
+                                    }
+
+                                    override fun setSelection(start: Int, end: Int): Boolean {
+                                        val now = SystemClock.uptimeMillis()
+                                        val curLen = outer.text?.length ?: 0
+                                        if (start == end && lastUserMoveAt > 0L && (now - lastUserMoveAt) < 250L &&
+                                            lastUserMovePos in 0..curLen && start != lastUserMovePos
+                                        ) {
+                                            val keep = lastUserMovePos
+                                            lastUserMoveAt = 0L
+                                            lastUserGuardAt = now
+                                            outer.post {
+                                                val len = outer.text?.length ?: 0
+                                                val safe = keep.coerceIn(0, len)
+                                                inImeEdit = true
+                                                try {
+                                                    if (outer.selectionStart != safe || outer.selectionEnd != safe) {
+                                                        outer.setSelection(safe)
+                                                    }
+                                                } finally {
+                                                    inImeEdit = false
+                                                }
+                                                (outer.context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager)
+                                                    ?.updateSelection(outer, safe, safe, -1, -1)
+                                            }
+                                            return true
+                                        }
+                                        inImeEdit = true
+                                        return try {
+                                            super.setSelection(start, end)
+                                        } finally {
+                                            inImeEdit = false
+                                        }
+                                    }
+
+                                    override fun setComposingRegion(start: Int, end: Int): Boolean {
+                                        val now = SystemClock.uptimeMillis()
+                                        val curSel = outer.selectionStart
+                                        val isMidWord = curSel == outer.selectionEnd && curSel in (start + 1) until end
+                                        val recentMove = (now - lastUserGuardAt) < 250L || (lastUserMoveAt > 0L && (now - lastUserMoveAt) < 250L)
+                                        if (recentMove && isMidWord) {
+                                            outer.post {
+                                                val len = outer.text?.length ?: 0
+                                                val safe = curSel.coerceIn(0, len)
+                                                (outer.context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager)
+                                                    ?.updateSelection(outer, safe, safe, -1, -1)
+                                            }
+                                            return true
+                                        }
+                                        return super.setComposingRegion(start, end)
+                                    }
+
+                                    override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean =
+                                        runImeEdit { super.setComposingText(text, newCursorPosition) }
+
+                                    override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean =
+                                        runImeEdit { super.commitText(text, newCursorPosition) }
+
+                                    override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean =
+                                        runImeEdit { super.deleteSurroundingText(beforeLength, afterLength) }
+                                }
                             }
 
                         }.apply {
 
                             setBackground(null)
 
-                            val pxPadH = (4 * resources.displayMetrics.density).toInt()
+                            includeFontPadding = false
 
-                            val pxPadV = (2 * resources.displayMetrics.density).toInt()
+                            gravity = Gravity.CENTER_VERTICAL or Gravity.START
+
+                            minHeight = (34 * d).toInt()
+
+                            val pxPadH = (4 * d).toInt()
+
+                            val pxPadV = (4 * d).toInt()
 
                             setPadding(pxPadH, pxPadV, pxPadH, pxPadV)
 
-                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
 
                             setTextColor(TeaColors.TextPrimary.toArgb())
 
@@ -998,9 +985,11 @@ fun ChatPanel(
 
                             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
 
-                            maxLines = 1
+                            isSingleLine = false
 
-                            setSingleLine(true)
+                            setHorizontallyScrolling(false)
+
+                            maxLines = 4
 
                             isFocusable = true
 
@@ -1008,11 +997,7 @@ fun ChatPanel(
 
                             isCursorVisible = true
 
-                            val density = resources.displayMetrics.density
-
-                            val cursorWidth = (2 * density).toInt().coerceAtLeast(2)
-
-                            val cursorHeight = (textSize * 1.25f).toInt()
+                            val cursorWidth = (2 * d).toInt().coerceAtLeast(2)
 
                             textCursorDrawable = android.graphics.drawable.GradientDrawable().apply {
 
@@ -1020,11 +1005,13 @@ fun ChatPanel(
 
                                 setColor(TeaColors.Accent.toArgb())
 
-                                setSize(cursorWidth, cursorHeight)
+                                setSize(cursorWidth, -1)
 
                             }
 
                             imeOptions = EditorInfo.IME_ACTION_SEND or EditorInfo.IME_FLAG_NO_EXTRACT_UI
+
+                            tag = splitMessagesEnabled
 
                             if (!splitMessagesEnabled) {
 
@@ -1052,23 +1039,31 @@ fun ChatPanel(
 
                             }
 
-                            setOnFocusChangeListener { _, hasFocus ->
+                            setOnFocusChangeListener { v, hasFocus ->
 
                                 if (hasFocus) {
 
-                                    showEmotes = false
-
                                     showPoints = false
+
+                                    if (showEmotes && !switchingToKeyboard) {
+                                        switchingToKeyboard = true
+                                        val imm = v.context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                                        imm?.showSoftInput(v, 0)
+                                    }
 
                                 }
 
                             }
 
-                            setOnClickListener {
-
-                                showEmotes = false
+                            setOnClickListener { v ->
 
                                 showPoints = false
+
+                                if (showEmotes && !switchingToKeyboard) {
+                                    switchingToKeyboard = true
+                                    val imm = v.context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                                    imm?.showSoftInput(v, 0)
+                                }
 
                             }
 
@@ -1090,9 +1085,14 @@ fun ChatPanel(
 
                                     val str = s?.toString().orEmpty()
 
-                                    currentInputText = str
+                                    if (currentInputText != str) {
+                                        currentInputText = str
+                                    }
 
-                                    inputCursorPos = selectionStart.coerceAtLeast(0)
+                                    val sel = selectionStart.coerceAtLeast(0)
+                                    if (inputCursorPos != sel) {
+                                        inputCursorPos = sel
+                                    }
 
                                 }
 
@@ -1122,20 +1122,14 @@ fun ChatPanel(
 
                         }
 
-                        if (!splitMessagesEnabled) {
+                        if (et.tag != splitMessagesEnabled) {
 
-                            if (et.filters.none { it is InputFilter.LengthFilter }) {
+                            et.tag = splitMessagesEnabled
 
-                                et.filters = arrayOf(InputFilter.LengthFilter(500))
-
-                            }
-
-                        } else {
-
-                            if (et.filters.isNotEmpty()) {
-
-                                et.filters = emptyArray()
-
+                            et.filters = if (!splitMessagesEnabled) {
+                                arrayOf(InputFilter.LengthFilter(500))
+                            } else {
+                                emptyArray()
                             }
 
                         }
@@ -1144,26 +1138,28 @@ fun ChatPanel(
 
                 )
 
-                IconButton(
-
-                    onClick = {
-
-                        val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-
-                        editTextInstance?.let { et ->
-
-                            imm?.hideSoftInputFromWindow(et.windowToken, 0)
-
-                            et.clearFocus()
-
-                        }
-
-                        showEmotes = true
-
-                    },
-
-                    modifier = Modifier.size(40.dp)
-
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(if (showEmotes && !switchingToKeyboard) TeaColors.Accent.copy(alpha = 0.18f) else Color.Transparent)
+                        .clickable {
+                            showPoints = false
+                            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                            val et = editTextInstance
+                            if (showEmotes && !switchingToKeyboard) {
+                                switchingToKeyboard = true
+                                et?.let {
+                                    it.requestFocus()
+                                    imm?.showSoftInput(it, 0)
+                                }
+                            } else {
+                                switchingToKeyboard = false
+                                showEmotes = true
+                                et?.let { imm?.hideSoftInputFromWindow(it.windowToken, 0) }
+                            }
+                        },
+                    contentAlignment = Alignment.Center
                 ) {
 
                     Icon(
@@ -1174,18 +1170,18 @@ fun ChatPanel(
 
                         tint = TeaColors.Accent,
 
-                        modifier = Modifier.size(22.dp)
+                        modifier = Modifier.size(21.dp)
 
                     )
 
                 }
 
-                IconButton(
-
-                    onClick = { performSend() },
-
-                    modifier = Modifier.size(40.dp)
-
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .clickable { performSend() },
+                    contentAlignment = Alignment.Center
                 ) {
 
                     Icon(
@@ -1203,6 +1199,33 @@ fun ChatPanel(
                 }
 
             }
+
+            ChatBottomDockSpacer(
+                showEmotes = showEmotes,
+                switchingToKeyboard = switchingToKeyboard,
+                onFinishedSwitchingToKeyboard = {
+                    switchingToKeyboard = false
+                    showEmotes = false
+                },
+                emotes = emotes,
+                categoryOrder = categoryOrder,
+                keepEmotePanelOpen = keepEmotePanelOpen,
+                onKeepOpenChange = {
+                    keepEmotePanelOpen = it
+                    clientSettingsStore.keepEmotePanelOpen = it
+                },
+                onPickEmote = { e ->
+                    editTextInstance?.let { et ->
+                        insertEmoteIntoEditText(et, e, context)
+                    }
+                    onPickEmote(e)
+                },
+                onToggleFavoriteEmote = onToggleFavoriteEmote,
+                onDismissEmotes = {
+                    switchingToKeyboard = false
+                    showEmotes = false
+                }
+            )
 
         } else {
 
@@ -1238,41 +1261,6 @@ fun ChatPanel(
 
     }
 
-    if (showEmotes) {
-
-        EmotePanel(
-
-            bundles = emotes,
-
-            categoryOrder = categoryOrder,
-
-            keepOpen = keepEmotePanelOpen,
-
-            onKeepOpenChange = {
-                keepEmotePanelOpen = it
-                clientSettingsStore.keepEmotePanelOpen = it
-            },
-
-            onPick = { e ->
-
-                editTextInstance?.let { et ->
-
-                    insertEmoteIntoEditText(et, e, context)
-
-                }
-
-                onPickEmote(e)
-
-            },
-
-            onToggleFavorite = onToggleFavoriteEmote,
-
-            onDismiss = { showEmotes = false }
-
-        )
-
-    }
-
     if (showPoints && points != null) {
 
         PointsPanel(
@@ -1291,6 +1279,79 @@ fun ChatPanel(
 
     }
 
+}
+
+@Composable
+private fun ChatBottomDockSpacer(
+    showEmotes: Boolean,
+    switchingToKeyboard: Boolean,
+    onFinishedSwitchingToKeyboard: () -> Unit,
+    emotes: EmoteBundles,
+    categoryOrder: List<String>,
+    keepEmotePanelOpen: Boolean,
+    onKeepOpenChange: (Boolean) -> Unit,
+    onPickEmote: (Emote) -> Unit,
+    onToggleFavoriteEmote: (Emote) -> Boolean,
+    onDismissEmotes: () -> Unit
+) {
+    val configuration = LocalConfiguration.current
+    val density = LocalDensity.current
+    val navBottomPx = WindowInsets.navigationBars.getBottom(density)
+    val imeRawPx = WindowInsets.ime.getBottom(density)
+    val imeDp = with(density) { (imeRawPx - navBottomPx).coerceAtLeast(0).toDp() }
+
+    var rememberedImeDp by remember(configuration.orientation) { mutableStateOf(300.dp) }
+    if (!showEmotes && !switchingToKeyboard && imeDp > 200.dp) {
+        rememberedImeDp = maxOf(rememberedImeDp, imeDp)
+    }
+
+    val maxPanelDp = (configuration.screenHeightDp * 0.44f).dp.coerceAtLeast(180.dp)
+    val dockHeightDp = rememberedImeDp.coerceIn(220.dp, maxPanelDp)
+
+    LaunchedEffect(switchingToKeyboard, imeDp, dockHeightDp) {
+        if (switchingToKeyboard) {
+            if (imeDp >= dockHeightDp * 0.85f) {
+                onFinishedSwitchingToKeyboard()
+            } else {
+                delay(450)
+                onFinishedSwitchingToKeyboard()
+            }
+        }
+    }
+
+    val wantPanelSpace = showEmotes || switchingToKeyboard
+    val targetEmoteDp = if (wantPanelSpace) dockHeightDp else 0.dp
+    val animatedEmoteDp by animateDpAsState(
+        targetValue = targetEmoteDp,
+        animationSpec = if (imeDp > 80.dp) {
+            androidx.compose.animation.core.snap()
+        } else {
+            androidx.compose.animation.core.tween(durationMillis = 180)
+        },
+        label = "emoteDockHeight"
+    )
+
+    val containerHeightDp = maxOf(imeDp, animatedEmoteDp)
+    if (containerHeightDp > 0.dp || showEmotes) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(containerHeightDp)
+        ) {
+            if (showEmotes && (!switchingToKeyboard || imeDp < 24.dp)) {
+                EmotePanel(
+                    bundles = emotes,
+                    categoryOrder = categoryOrder,
+                    keepOpen = keepEmotePanelOpen,
+                    onKeepOpenChange = onKeepOpenChange,
+                    onPick = onPickEmote,
+                    onToggleFavorite = onToggleFavoriteEmote,
+                    onDismiss = onDismissEmotes,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+        }
+    }
 }
 
 /**

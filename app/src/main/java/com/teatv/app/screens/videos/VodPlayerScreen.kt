@@ -369,9 +369,8 @@ fun VodPlayerScreen(
                         onClick = { smartSeek((currentPosition + 15000).coerceAtMost(duration)) },
                         modifier = Modifier.size(40.dp).background(haze, CircleShape)
                     ) {
-                        // Примечание: тут у тебя стоял ic_refresh, логичнее ic_forward, но оставил как было
                         Icon(
-                            painter = painterResource(R.drawable.ic_refresh),
+                            painter = painterResource(R.drawable.ic_forward),
                             contentDescription = "+15с",
                             tint = Color.White,
                             modifier = Modifier.size(20.dp)

@@ -5,6 +5,7 @@ import com.teatv.app.chat.ChatMessage
 import com.teatv.app.chat.badges.BadgeRef
 import com.teatv.app.chat.emotes.Emote
 import com.teatv.app.chat.emotes.EmoteKind
+import com.teatv.app.chat.points.PointsRepository
 import com.teatv.app.data.ChannelInfo
 import com.teatv.app.data.FollowedChannel
 import com.teatv.app.data.LiveStream
@@ -16,6 +17,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import java.io.IOException
 import java.util.concurrent.TimeUnit
 import com.teatv.app.data.LiveStreamPage
 import com.teatv.app.data.SearchCategory
@@ -23,12 +25,38 @@ import com.teatv.app.data.SearchChannel
 import com.teatv.app.data.ChannelVideo
 import com.teatv.app.data.MySubscription
 
+class TwitchUnauthorizedException(message: String) : IOException(message)
+
+enum class TokenValidationResult {
+    Valid,
+    Unauthorized,
+    NetworkError
+}
+
 class TwitchApi(
-    private val client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
-        .build()
+    private val client: OkHttpClient = PointsRepository.httpClient()
 ) {
+    /** Явная проверка OAuth-токена: отличает 401 от сетевого сбоя при смене VPN. */
+    suspend fun validateToken(token: String): TokenValidationResult =
+        withContext(Dispatchers.IO) {
+            if (token.isBlank()) return@withContext TokenValidationResult.Unauthorized
+            try {
+                val req = Request.Builder()
+                    .url("https://id.twitch.tv/oauth2/validate")
+                    .header("Authorization", "OAuth $token")
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    when {
+                        resp.code == 401 -> TokenValidationResult.Unauthorized
+                        resp.isSuccessful -> TokenValidationResult.Valid
+                        else -> TokenValidationResult.NetworkError
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w("TeaTV-Api", "validateToken network/transient failure", e)
+                TokenValidationResult.NetworkError
+            }
+        }
 
     /** Профиль канала с описанием (GET /helix/users). */
     suspend fun getUserProfile(userId: String, token: String): TwitchUser? =
@@ -175,7 +203,8 @@ class TwitchApi(
                 .build()
             client.newCall(request).execute().use { resp ->
                 val text = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) error("Helix users failed: ${resp.code} $text")
+                if (resp.code == 401) throw TwitchUnauthorizedException("Helix users failed: 401 $text")
+                if (!resp.isSuccessful) throw IOException("Helix users failed: ${resp.code} $text")
                 parseUser(JSONObject(text).getJSONArray("data").getJSONObject(0))
             }
         }
@@ -200,29 +229,30 @@ class TwitchApi(
                     .build()
 
                 var nextCursor: String? = null
-                val fetched = try {
-                    client.newCall(request).execute().use { resp ->
-                        val text = resp.body?.string().orEmpty()
-                        if (!resp.isSuccessful) {
-                            Log.w("TeaTV-Api", "Followed channels failed ${resp.code}: $text")
-                            return@use emptyList()
-                        }
-                        val root = JSONObject(text)
-                        val arr = root.optJSONArray("data") ?: return@use emptyList()
-                        nextCursor = root.optJSONObject("pagination")?.optString("cursor")?.takeIf { it.isNotBlank() }
-                        List(arr.length()) { i ->
-                            val o = arr.getJSONObject(i)
-                            FollowedChannel(
-                                broadcasterId = o.getString("broadcaster_id"),
-                                broadcasterLogin = o.getString("broadcaster_login"),
-                                broadcasterName = o.getString("broadcaster_name"),
-                                followedAt = o.optString("followed_at", "")
-                            )
-                        }
+                val fetched = client.newCall(request).execute().use { resp ->
+                    val text = resp.body?.string().orEmpty()
+                    if (resp.code == 401) {
+                        throw TwitchUnauthorizedException("Followed channels 401: $text")
                     }
-                } catch (e: Exception) {
-                    Log.w("TeaTV-Api", "Followed channels exception", e)
-                    emptyList()
+                    if (!resp.isSuccessful) {
+                        Log.w("TeaTV-Api", "Followed channels failed ${resp.code}: $text")
+                        if (pageCount == 0) {
+                            throw IOException("Followed channels failed: ${resp.code}")
+                        }
+                        return@use emptyList()
+                    }
+                    val root = JSONObject(text)
+                    val arr = root.optJSONArray("data") ?: return@use emptyList()
+                    nextCursor = root.optJSONObject("pagination")?.optString("cursor")?.takeIf { it.isNotBlank() }
+                    List(arr.length()) { i ->
+                        val o = arr.getJSONObject(i)
+                        FollowedChannel(
+                            broadcasterId = o.getString("broadcaster_id"),
+                            broadcasterLogin = o.getString("broadcaster_login"),
+                            broadcasterName = o.getString("broadcaster_name"),
+                            followedAt = o.optString("followed_at", "")
+                        )
+                    }
                 }
 
                 if (fetched.isEmpty()) break
@@ -254,33 +284,34 @@ class TwitchApi(
                     .build()
 
                 var nextCursor: String? = null
-                val fetched = try {
-                    client.newCall(request).execute().use { resp ->
-                        val text = resp.body?.string().orEmpty()
-                        if (!resp.isSuccessful) {
-                            Log.w("TeaTV-Api", "Followed streams failed ${resp.code}: $text")
-                            return@use emptyList()
-                        }
-                        val root = JSONObject(text)
-                        val arr = root.optJSONArray("data") ?: return@use emptyList()
-                        nextCursor = root.optJSONObject("pagination")?.optString("cursor")?.takeIf { it.isNotBlank() }
-                        List(arr.length()) { i ->
-                            val o = arr.getJSONObject(i)
-                            LiveStream(
-                                userId = o.getString("user_id"),
-                                startedAt = o.optString("started_at", ""),
-                                userName = o.getString("user_name"),
-                                gameId = o.optString("game_id", ""),
-                                gameName = o.optString("game_name", ""),
-                                title = o.optString("title", ""),
-                                viewerCount = o.optInt("viewer_count", 0),
-                                thumbnailUrl = o.optString("thumbnail_url", "")
-                            )
-                        }
+                val fetched = client.newCall(request).execute().use { resp ->
+                    val text = resp.body?.string().orEmpty()
+                    if (resp.code == 401) {
+                        throw TwitchUnauthorizedException("Followed streams 401: $text")
                     }
-                } catch (e: Exception) {
-                    Log.w("TeaTV-Api", "Followed streams exception", e)
-                    emptyList()
+                    if (!resp.isSuccessful) {
+                        Log.w("TeaTV-Api", "Followed streams failed ${resp.code}: $text")
+                        if (pageCount == 0) {
+                            throw IOException("Followed streams failed: ${resp.code}")
+                        }
+                        return@use emptyList()
+                    }
+                    val root = JSONObject(text)
+                    val arr = root.optJSONArray("data") ?: return@use emptyList()
+                    nextCursor = root.optJSONObject("pagination")?.optString("cursor")?.takeIf { it.isNotBlank() }
+                    List(arr.length()) { i ->
+                        val o = arr.getJSONObject(i)
+                        LiveStream(
+                            userId = o.getString("user_id"),
+                            startedAt = o.optString("started_at", ""),
+                            userName = o.getString("user_name"),
+                            gameId = o.optString("game_id", ""),
+                            gameName = o.optString("game_name", ""),
+                            title = o.optString("title", ""),
+                            viewerCount = o.optInt("viewer_count", 0),
+                            thumbnailUrl = o.optString("thumbnail_url", "")
+                        )
+                    }
                 }
 
                 if (fetched.isEmpty()) break

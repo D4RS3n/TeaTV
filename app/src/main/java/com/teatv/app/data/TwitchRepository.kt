@@ -166,7 +166,8 @@ class TwitchRepository(
     }
 
     /** Helix-токен своей заявки. */
-    private fun helix(): String = tokenStore.helixToken ?: ("No Helix token")
+    private fun helix(): String = tokenStore.helixToken?.takeIf { it.isNotBlank() }
+        ?: throw com.teatv.app.auth.TwitchUnauthorizedException("Missing Helix token")
 
     suspend fun getProfile(): TwitchUser {
         profileCache?.let { return it }
@@ -182,28 +183,44 @@ class TwitchRepository(
 
     suspend fun getFollowedStreamers(force: Boolean = false): List<StreamerItem> {
         if (!force) streamersCache?.let { return it }
-        val me = getProfile()
-        val follows = api.getFollowedChannels(me.id, helix())
-        val users = api.getUsersByIds(follows.map { it.broadcasterId }, helix())
-            .associateBy { it.id }
-        val streams = try {
-            api.getFollowedStreams(me.id, helix()).associateBy { it.userId }
-        } catch (_: Exception) {
-            emptyMap()
+        try {
+            val token = helix()
+            val me = getProfile()
+            val follows = api.getFollowedChannels(me.id, token)
+            if (follows.isEmpty()) {
+                streamersCache = emptyList()
+                return emptyList()
+            }
+            val users = api.getUsersByIds(follows.map { it.broadcasterId }, token)
+                .associateBy { it.id }
+            val streams = try {
+                api.getFollowedStreams(me.id, token).associateBy { it.userId }
+            } catch (_: Exception) {
+                emptyMap()
+            }
+            val items = follows.mapNotNull { f ->
+                val u = users[f.broadcasterId]
+                val s = streams[f.broadcasterId]
+                StreamerItem(
+                    id = f.broadcasterId,
+                    login = u?.login ?: f.broadcasterLogin,
+                    name = u?.displayName ?: f.broadcasterName,
+                    avatarUrl = u?.avatarUrl.orEmpty(),
+                    isLive = s != null,
+                    stream = s
+                )
+            }
+            streamersCache = items
+            return items
+        } catch (helixErr: Exception) {
+            // Fallback через GQL (работает по accessToken, даже если Helix 401 или упал)
+            val gqlList = gql.getFollowedStreamersGql()
+            if (gqlList != null) {
+                streamersCache = gqlList
+                return gqlList
+            }
+            throw helixErr
         }
-        val items = follows.mapNotNull { f ->
-            val u = users[f.broadcasterId] ?: return@mapNotNull null
-            StreamerItem(
-                id = u.id,
-                login = u.login,
-                name = u.displayName,
-                avatarUrl = u.avatarUrl,
-                isLive = streams.containsKey(u.id),
-                stream = streams[u.id]
-            )
-        }
-        streamersCache = items
-        return items
     }
 
     /** Живые категории из GQL (веб-токен внутри query()). */
@@ -342,22 +359,9 @@ class TwitchRepository(
 
 
 
-        // 3. Twitch GQL relationship
-
+        // 3. Twitch GQL self.follower (актуальное поле вместо устаревшего relationship)
         try {
-
-            val q = """{"query":"query { user(id: \"$broadcasterId\") { relationship { followedAt } } }"}"""
-
-            val resp = gql.queryWeb(q)
-
-            val rel = org.json.JSONObject(resp).optJSONObject("data")?.optJSONObject("user")?.optJSONObject("relationship")
-
-            if (rel != null && !rel.optString("followedAt").isNullOrBlank()) {
-
-                return@withContext true
-
-            }
-
+            gql.isFollowingUser(broadcasterId)?.let { return@withContext it }
         } catch (_: Exception) {}
 
 

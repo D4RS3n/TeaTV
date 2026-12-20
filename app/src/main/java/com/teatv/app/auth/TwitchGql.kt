@@ -2,11 +2,14 @@ package com.teatv.app.auth
 
 import android.util.Log
 import com.teatv.app.chat.ChatMessage
+import com.teatv.app.chat.points.PointsRepository
 import com.teatv.app.data.CategoryDetails
 import com.teatv.app.data.ChannelClip
 import com.teatv.app.data.FollowedCategory
+import com.teatv.app.data.LiveStream
 import com.teatv.app.data.MySubscription
 import com.teatv.app.data.SocialLink
+import com.teatv.app.data.StreamerItem
 import com.teatv.app.data.TwitchUser
 import org.json.JSONObject
 import com.teatv.app.data.ChannelPanel
@@ -18,7 +21,20 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-/** GQL с автопродлением integrity + мутации + токен воспроизведения. */
+data class GqlMutationResult(
+    val ok: Boolean,
+    val isAuthError: Boolean = false,
+    val isIntegrityError: Boolean = false,
+    val rawError: String? = null
+)
+
+enum class WebAuthCheck {
+    Valid,
+    Unauthenticated,
+    NetworkError
+}
+
+/** GQL с автопродлением integrity + мутации + токен воспроизведения (через DoH-клиент). */
 class TwitchGql(
     private val tokenStore: TokenStore,
     private val appContext: android.content.Context
@@ -26,47 +42,63 @@ class TwitchGql(
     private val integrityWebView: TwitchIntegrityWebView by lazy {
         TwitchIntegrityWebView(appContext)
     }
+    private val http: OkHttpClient get() = PointsRepository.httpClient()
     private val ic = TwitchIntegrity()
-    private val http = OkHttpClient()
     private var integrityToken: String? = null
     private var integrityExp: Long = 0L
+    private var integrityRetryAt: Long = 0L
     private var webIntegrity: String? = null
     private var webExp: Long = 0L
+    private var webRetryAt: Long = 0L
+
+    companion object {
+        private const val WEB_UA =
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36" +
+                    " (KHTML, like Gecko) Chrome/140.0.0.0 Mobile Safari/537.36"
+    }
 
     /** Запрос с веб client-id: persisted-хэши Twitch привязаны к клиенту. */
     suspend fun queryWeb(jsonBody: String): String {
         val token = tokenStore.accessToken ?: error("No access token")
-        val cid = "kimne78kx3ncx6brgo4mv6wki5h1ko"
+        val cid = TwitchAuth.WEB_CLIENT_ID
         val did = tokenStore.deviceId
-        if (webIntegrity == null || System.currentTimeMillis() >= webExp) {
-            val o = JSONObject(ic.raw(token, cid, did))
-            webIntegrity = o.optString("token", "")
-            val exp = o.optLong("expiration", 0L)
-            webExp = if (exp > 0) exp - 60_000
-            else System.currentTimeMillis() + 3 * 60 * 60 * 1000L
+        val cachedStored = tokenStore.validClientIntegrity(cid)
+        val activeInteg = if (cachedStored != null) {
+            cachedStored
+        } else {
+            refreshWebIfNeeded(token, cid, did)
+            webIntegrity.orEmpty()
         }
-        return ic.gql(token, cid, did, webIntegrity.orEmpty(), jsonBody)
+        val resp = ic.gql(token, cid, did, activeInteg, jsonBody)
+        if (isIntegrityFailure(resp)) {
+            tokenStore.clearClientIntegrity()
+            webIntegrity = null
+            webExp = 0L
+            val webRes = integrityWebView.getToken(token, did, forceRefresh = true)
+            if (webRes != null) {
+                tokenStore.saveClientIntegrity(webRes.token, webRes.expirationMs, cid, webRes.deviceId)
+                return ic.gql(token, cid, tokenStore.deviceId, webRes.token, jsonBody)
+            }
+        }
+        return resp
     }
 
     /**
-     * Выполняет мутацию через Persisted Query, мимикрируя под официальный веб-клиент Twitch.
-     * Использует web-токен (accessToken) и внутренний Client-ID сайта.
+     * Выполняет мутацию через Persisted Query, используя актуальный веб Client-ID и Integrity.
      */
-    suspend fun executePersistedMutation(operationName: String, variables: org.json.JSONObject): String =
-        withContext(Dispatchers.IO) { // <-- ЯВНЫЙ ПЕРЕХОД В ФОНОВЫЙ ПОТОК
-
+    suspend fun executePersistedMutation(operationName: String, variables: JSONObject): String =
+        withContext(Dispatchers.IO) {
             val token = tokenStore.accessToken ?: throw IllegalStateException("No web authToken available")
-            val cid = "kimne7vaqkx1s49fe5vaoicxus1cfq"
-            val did = tokenStore.deviceId
+            val cid = TwitchAuth.WEB_CLIENT_ID
             val hash = TwitchPersistedQueries.getHash(operationName)
                 ?: throw IllegalArgumentException("No hash found for operation: $operationName")
 
-            val payload = org.json.JSONArray().apply {
-                put(org.json.JSONObject().apply {
+            val payload = JSONArray().apply {
+                put(JSONObject().apply {
                     put("operationName", operationName)
                     put("variables", variables)
-                    put("extensions", org.json.JSONObject().apply {
-                        put("persistedQuery", org.json.JSONObject().apply {
+                    put("extensions", JSONObject().apply {
+                        put("persistedQuery", JSONObject().apply {
                             put("version", 1)
                             put("sha256Hash", hash)
                         })
@@ -74,21 +106,179 @@ class TwitchGql(
                 })
             }.toString()
 
-            val mediaType = "application/json; charset=utf-8".toMediaType()
-            val request = okhttp3.Request.Builder()
-                .url("https://gql.twitch.tv/gql")
-                .post(payload.toRequestBody(mediaType))
-                .header("Authorization", "OAuth $token")
-                .header("Client-Id", cid)
-                .header("X-Device-Id", did)
-                .header("User-Agent", "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Mobile Safari/537.36")
-                .build()
+            val cachedInteg = tokenStore.validClientIntegrity(cid)
+            if (cachedInteg != null) {
+                val firstResp = postWebRaw(token, cid, tokenStore.deviceId, cachedInteg, payload)
+                if (!isIntegrityFailure(firstResp)) {
+                    return@withContext firstResp
+                }
+                tokenStore.clearClientIntegrity()
+            }
 
-            // Выполнение запроса теперь безопасно в фоне
-            http.newCall(request).execute().use { resp ->
-                resp.body?.string() ?: throw Exception("Empty response from GQL")
+            // Попытка обновить Client-Integrity через WebView-сессию и повторить запрос в KPSDK
+            val webRes = integrityWebView.getToken(token, tokenStore.deviceId, forceRefresh = false)
+            if (webRes != null) {
+                tokenStore.saveClientIntegrity(webRes.token, webRes.expirationMs, cid, webRes.deviceId)
+                val secondResp = postWebRaw(token, cid, tokenStore.deviceId, webRes.token, payload)
+                if (!isIntegrityFailure(secondResp)) {
+                    return@withContext secondResp
+                }
+            }
+
+            // Последний рубеж: выполнить мутацию прямо внутри www.twitch.tv WebView с KPSDK
+            val inBrowser = integrityWebView.executeWebGql(token, tokenStore.deviceId, payload)
+            if (!inBrowser.isNullOrBlank()) {
+                return@withContext inBrowser
+            }
+
+            postWebRaw(token, cid, tokenStore.deviceId, "", payload)
+        }
+
+    /** Надёжная мутация Follow / Unfollow с каскадом (Web APQ + Integrity -> Android -> WebView KPSDK). */
+    suspend fun mutateFollow(targetId: String, follow: Boolean): GqlMutationResult =
+        withContext(Dispatchers.IO) {
+            val token = tokenStore.accessToken
+                ?: return@withContext GqlMutationResult(ok = false, isAuthError = true, rawError = "No web authToken")
+
+            val opName = if (follow) "FollowButton_FollowUser" else "FollowButton_UnfollowUser"
+            val input = JSONObject().apply {
+                if (follow) put("disableNotifications", false)
+                put("targetID", targetId)
+            }
+            val variables = JSONObject().put("input", input)
+            val hash = TwitchPersistedQueries.getHash(opName)
+                ?: return@withContext GqlMutationResult(ok = false, rawError = "No hash for $opName")
+
+            val payload = JSONArray().apply {
+                put(JSONObject().apply {
+                    put("operationName", opName)
+                    put("variables", variables)
+                    put("extensions", JSONObject().apply {
+                        put("persistedQuery", JSONObject().apply {
+                            put("version", 1)
+                            put("sha256Hash", hash)
+                        })
+                    })
+                })
+            }.toString()
+
+            val cid = TwitchAuth.WEB_CLIENT_ID
+
+            // 1. Быстрый путь: кэшированный браузерный Client-Integrity с тем же X-Device-Id
+            val cachedInteg = tokenStore.validClientIntegrity(cid)
+            if (cachedInteg != null) {
+                val r1 = runCatching { postWebRaw(token, cid, tokenStore.deviceId, cachedInteg, payload) }.getOrNull()
+                if (r1 != null) {
+                    val parsed1 = parseFollowResult(r1, follow)
+                    if (parsed1.ok || parsed1.isAuthError) return@withContext parsed1
+                    if (parsed1.isIntegrityError) tokenStore.clearClientIntegrity()
+                }
+            }
+
+            // 2. Fallback: Android Client-ID + сырая GraphQL мутация
+            val androidMutation = if (follow) {
+                """{"query":"mutation { followUser(input: {targetID: \"$targetId\", disableNotifications: false}) { follow { user { id } } error { code } } }"}"""
+            } else {
+                """{"query":"mutation { unfollowUser(input: {targetID: \"$targetId\"}) { follow { user { id } } } }"}"""
+            }
+            val r2 = runCatching { query(androidMutation) }.getOrNull()
+            if (r2 != null) {
+                val parsed2 = parseFollowResult(r2, follow)
+                if (parsed2.ok || parsed2.isAuthError) return@withContext parsed2
+            }
+
+            // 3. KPSDK-подписанное выполнение прямо в скрытом WebView (www.twitch.tv)
+            val r3 = runCatching {
+                integrityWebView.executeWebGql(token, tokenStore.deviceId, payload)
+            }.getOrNull()
+            if (!r3.isNullOrBlank()) {
+                val parsed3 = parseFollowResult(r3, follow)
+                // Сохраним полученный KPSDK токен на будущее, если WebView его поймал
+                integrityWebView.getToken(token, tokenStore.deviceId, forceRefresh = false)?.let { fresh ->
+                    tokenStore.saveClientIntegrity(fresh.token, fresh.expirationMs, cid, fresh.deviceId)
+                }
+                return@withContext parsed3
+            }
+
+            GqlMutationResult(ok = false, isIntegrityError = true, rawError = "Follow mutation rejected by Twitch integrity check")
+        }
+
+    private fun postWebRaw(
+        token: String,
+        cid: String,
+        did: String,
+        integrity: String,
+        payload: String
+    ): String {
+        val mediaType = "application/json; charset=utf-8".toMediaType()
+        val request = Request.Builder()
+            .url("https://gql.twitch.tv/gql")
+            .post(payload.toRequestBody(mediaType))
+            .header("Authorization", "OAuth $token")
+            .header("Client-Id", cid)
+            .header("X-Device-Id", did)
+            .header("Origin", "https://www.twitch.tv")
+            .header("Referer", "https://www.twitch.tv/")
+            .header("User-Agent", WEB_UA)
+            .apply {
+                if (integrity.isNotBlank()) header("Client-Integrity", integrity)
+            }
+            .build()
+
+        return http.newCall(request).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful && raw.isBlank()) {
+                JSONObject().put("error", "HTTP ${resp.code}").put("status", resp.code).toString()
+            } else {
+                raw
             }
         }
+    }
+
+    private fun isIntegrityFailure(raw: String): Boolean =
+        raw.contains("IntegrityCheckFailed", ignoreCase = true) ||
+            raw.contains("failed integrity check", ignoreCase = true)
+
+    private fun parseFollowResult(raw: String, follow: Boolean): GqlMutationResult {
+        if (raw.isBlank()) return GqlMutationResult(ok = false, rawError = "Empty GQL response")
+        val trimmed = raw.trim()
+        val obj = try {
+            if (trimmed.startsWith("[")) JSONArray(trimmed).optJSONObject(0)
+            else JSONObject(trimmed)
+        } catch (_: Exception) {
+            return GqlMutationResult(ok = false, rawError = raw.take(200))
+        } ?: return GqlMutationResult(ok = false, rawError = raw.take(200))
+
+        if (obj.has("error") && !obj.isNull("error")) {
+            val msg = obj.optString("message").ifBlank { obj.optString("error") }
+            val status = obj.optInt("status", 0)
+            return GqlMutationResult(
+                ok = false,
+                isAuthError = status == 401 || msg.contains("invalid oauth", true),
+                rawError = msg
+            )
+        }
+
+        val errors = obj.optJSONArray("errors")
+        if (errors != null && errors.length() > 0) {
+            val errStr = errors.toString()
+            return GqlMutationResult(
+                ok = false,
+                isAuthError = errStr.contains("unauthenticated", true) || errStr.contains("invalid oauth", true),
+                isIntegrityError = isIntegrityFailure(errStr),
+                rawError = errors.optJSONObject(0)?.optString("message") ?: errStr.take(200)
+            )
+        }
+
+        val field = if (follow) "followUser" else "unfollowUser"
+        val payload = obj.optJSONObject("data")?.optJSONObject(field)
+            ?: return GqlMutationResult(ok = false, rawError = "Missing $field in GQL response")
+        val payloadErr = payload.optJSONObject("error")
+        if (payloadErr != null) {
+            return GqlMutationResult(ok = false, rawError = payloadErr.optString("code", "Follow rejected"))
+        }
+        return GqlMutationResult(ok = true)
+    }
 
     suspend fun query(jsonBody: String): String {
         val token = tokenStore.accessToken ?: error("No access token")
@@ -97,6 +287,88 @@ class TwitchGql(
         refreshIfStale(token, cid, did)
         Log.d("TeaTV-GQL", "query with token len=${token.length}, cid=$cid, integrity=${integrityToken?.take(20)}")
         return ic.gql(token, cid, did, integrityToken.orEmpty(), jsonBody)
+    }
+
+    /** Список фоллоу-каналов (live + offline) через GQL — резервный источник при падении Helix. */
+    suspend fun getFollowedStreamersGql(): List<StreamerItem>? = withContext(Dispatchers.IO) {
+        val out = linkedMapOf<String, StreamerItem>()
+        var cursor: String? = null
+        var page = 0
+        try {
+            do {
+                val afterArg = if (cursor != null) ", after: \"$cursor\"" else ""
+                val q = """{"query":"query { currentUser { follows(first: 100$afterArg) { pageInfo { hasNextPage } edges { cursor node { id login displayName profileImageURL(width: 300) stream { id title viewersCount createdAt previewImageURL(width: 440, height: 248) game { id displayName name } } } } } } }"}"""
+                val r = query(q)
+                val root = runCatching { JSONObject(r) }.getOrNull() ?: return@withContext null
+                if (root.has("errors") && root.optJSONObject("data")?.optJSONObject("currentUser") == null) {
+                    Log.w("TeaTV-GQL", "getFollowedStreamersGql error: ${r.take(250)}")
+                    return@withContext null
+                }
+                val curUser = root.optJSONObject("data")?.optJSONObject("currentUser")
+                    ?: return@withContext null
+                val follows = curUser.optJSONObject("follows") ?: break
+                val edges = follows.optJSONArray("edges") ?: break
+                for (i in 0 until edges.length()) {
+                    val edge = edges.optJSONObject(i) ?: continue
+                    val node = edge.optJSONObject("node") ?: continue
+                    val id = node.optString("id")
+                    val login = node.optString("login")
+                    if (id.isBlank() || login.isBlank()) continue
+                    val display = node.optString("displayName", login).ifBlank { login }
+                    val avatar = node.optString("profileImageURL", "")
+                    val st = node.optJSONObject("stream")
+                    val live = st != null
+                    val liveStream = if (st != null) {
+                        val g = st.optJSONObject("game")
+                        LiveStream(
+                            userId = id,
+                            userName = display,
+                            gameId = g?.optString("id", "").orEmpty(),
+                            gameName = g?.optString("displayName")?.takeIf { it.isNotBlank() }
+                                ?: g?.optString("name", "").orEmpty(),
+                            title = st.optString("title", ""),
+                            viewerCount = st.optInt("viewersCount", 0),
+                            thumbnailUrl = st.optString("previewImageURL", ""),
+                            startedAt = st.optString("createdAt", "")
+                        )
+                    } else null
+
+                    out[id] = StreamerItem(
+                        id = id,
+                        login = login,
+                        name = display,
+                        avatarUrl = avatar,
+                        isLive = live,
+                        stream = liveStream
+                    )
+                }
+                val hasNext = follows.optJSONObject("pageInfo")?.optBoolean("hasNextPage", false) == true
+                val lastCursor = if (edges.length() > 0) {
+                    edges.optJSONObject(edges.length() - 1)?.optString("cursor")?.takeIf { it.isNotBlank() }
+                } else null
+                cursor = if (hasNext && lastCursor != null) lastCursor else null
+                page++
+            } while (cursor != null && page < 5)
+
+            out.values.sortedWith(compareByDescending<StreamerItem> { it.isLive }.thenByDescending { it.stream?.viewerCount ?: 0 })
+        } catch (e: Exception) {
+            Log.w("TeaTV-GQL", "getFollowedStreamersGql failed", e)
+            null
+        }
+    }
+
+    /** Проверка фоллоу конкретного канала через GQL (null при сбое сети/авторизации). */
+    suspend fun isFollowingUser(targetId: String): Boolean? = withContext(Dispatchers.IO) {
+        try {
+            val r = query("""{"query":"query { user(id: \"$targetId\") { self { follower { followedAt } } } }"}""")
+            val root = JSONObject(r)
+            if (root.has("errors")) return@withContext null
+            val self = root.optJSONObject("data")?.optJSONObject("user")?.optJSONObject("self")
+                ?: return@withContext null
+            self.optJSONObject("follower") != null
+        } catch (_: Exception) {
+            null
+        }
     }
 
 
@@ -238,32 +510,53 @@ class TwitchGql(
         false
     }
 
-    /** Текущий пользователь (работает и с веб-кукой, и с OAuth-токеном). */
-    suspend fun currentUser(): TwitchUser? {
+    /** Текущий пользователь + явный статус авторизации (отличает сеть от отозванного токена). */
+    suspend fun currentUserWithStatus(): Pair<TwitchUser?, WebAuthCheck> {
+        if (tokenStore.accessToken.isNullOrBlank()) {
+            return null to WebAuthCheck.Unauthenticated
+        }
         return try {
             val r = query(
                 """{"query":"query { currentUser { id login displayName profileImageURL(width: 300) } }"}"""
             )
-            if (r.contains("\"errors\"")) {
-                null
-            } else {
-                val u = JSONObject(r).optJSONObject("data")?.optJSONObject("currentUser")
-                if (u == null) {
-                    null
+            if (r.isBlank()) return null to WebAuthCheck.NetworkError
+            val root = runCatching { JSONObject(r) }.getOrNull()
+                ?: return null to WebAuthCheck.NetworkError
+
+            if (root.has("error") && !root.isNull("error")) {
+                val status = root.optInt("status", 0)
+                return if (status == 401) null to WebAuthCheck.Unauthenticated
+                else null to WebAuthCheck.NetworkError
+            }
+            if (root.has("errors")) {
+                val errStr = root.optJSONArray("errors")?.toString().orEmpty()
+                return if (errStr.contains("unauthenticated", true) || errStr.contains("invalid oauth", true)) {
+                    null to WebAuthCheck.Unauthenticated
                 } else {
-                    TwitchUser(
-                        id = u.getString("id"),
-                        login = u.getString("login"),
-                        displayName = u.optString("displayName", u.getString("login")),
-                        avatarUrl = u.optString("profileImageURL", "")
-                    )
+                    null to WebAuthCheck.NetworkError
                 }
+            }
+            val data = root.optJSONObject("data") ?: return null to WebAuthCheck.NetworkError
+            val u = data.optJSONObject("currentUser")
+            if (u == null) {
+                // От Twitch пришёл чистый {"data":{"currentUser":null}} — кука протухла/отозвана
+                null to WebAuthCheck.Unauthenticated
+            } else {
+                TwitchUser(
+                    id = u.getString("id"),
+                    login = u.getString("login"),
+                    displayName = u.optString("displayName", u.getString("login")),
+                    avatarUrl = u.optString("profileImageURL", "")
+                ) to WebAuthCheck.Valid
             }
         } catch (e: Exception) {
             Log.e("TeaTV-GQL", "currentUser failed", e)
-            null
+            null to WebAuthCheck.NetworkError
         }
     }
+
+    /** Текущий пользователь (работает и с веб-кукой, и с OAuth-токеном). */
+    suspend fun currentUser(): TwitchUser? = currentUserWithStatus().first
 
     /** Токен воспроизведения (value+signature) для live. */
     suspend fun playbackAccessToken(login: String): Pair<String, String>? {
@@ -571,72 +864,36 @@ class TwitchGql(
             Log.w("TeaTV-GQL", "vod chat gql failed: ${e.message}")
         }
 
-        // Ветка 2: REST v5 comments (kraken-формат).
-        return try {
-            val req = Request.Builder()
-                .url("https://api.twitch.tv/v5/videos/$videoId/comments?content_offset_seconds=$contentOffsetSeconds")
-                .header("Client-ID", "kimne78kx3ncx6brgo4mv6wki5h1ko")
-                .header("Accept", "application/json")
-                .build()
-            http.newCall(req).execute().use { resp ->
-                val body = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
-                    Log.w("TeaTV-GQL", "vod chat v5 http ${resp.code}")
-                    return@use emptyList<ChatMessage>() to null
-                }
-                val arr = JSONObject(body).optJSONArray("comments")
-                    ?: return@use emptyList<ChatMessage>() to null
-                val out = mutableListOf<ChatMessage>()
-                for (i in 0 until arr.length()) {
-                    val c = arr.optJSONObject(i) ?: continue
-                    val content = c.optJSONObject("content")
-                    var text = content?.optString("text").orEmpty()
-                    if (text.isBlank()) {
-                        val frags = content?.optJSONArray("fragments")
-                        text = buildString {
-                            if (frags != null) {
-                                for (j in 0 until frags.length()) {
-                                    append(frags.optJSONObject(j)?.optString("text").orEmpty())
-                                }
-                            }
-                        }
-                    }
-                    val commenterObj = c.optJSONObject("commenter")
-                    val sender = commenterObj?.optString("display_name") ?: "Unknown"
-                    val senderId = commenterObj?.optString("_id")?.takeIf { it.isNotBlank() }
-                    val senderLogin = commenterObj?.optString("name")?.takeIf { it.isNotBlank() }
-                    val userColor = c.optJSONObject("message")?.optString("user_color")
-                    val offSec = c.optDouble("content_offset_seconds", contentOffsetSeconds.toDouble()).toInt()
-                    out += ChatMessage(
-                        id = c.optString("_id"),
-                        sender = sender,
-                        color = resolveNickColor(sender, userColor),
-                        text = text,
-                        badges = emptyList(),
-                        replyToId = null,
-                        replyToName = null,
-                        replyToBody = null,
-                        senderId = senderId,
-                        senderLogin = senderLogin,
-                        offsetSeconds = offSec
-                    )
-                }
-                Log.i("TeaTV-GQL", "vod chat ok via v5 (${out.size} msgs)")
-                out to null
-            }
-        } catch (e: Exception) {
-            Log.e("TeaTV-GQL", "vod chat v5 failed", e)
-            emptyList<ChatMessage>() to null
+        return emptyList<ChatMessage>() to null
+    }
+
+    private suspend fun refreshWebIfNeeded(token: String, cid: String, did: String) {
+        val now = System.currentTimeMillis()
+        if (!webIntegrity.isNullOrBlank() && now < webExp) return
+        if (now < webRetryAt) return
+        val res = runCatching { ic.fetchIntegrity(token, cid, did) }.getOrNull()
+        if (res != null && res.ok && !res.token.isNullOrBlank()) {
+            webIntegrity = res.token
+            webExp = if (res.expirationMs > now) res.expirationMs - 60_000L
+            else now + 3 * 60 * 60 * 1000L
+        } else {
+            webIntegrity = null
+            webRetryAt = now + 2 * 60 * 1000L
         }
     }
 
     private suspend fun refreshIfStale(token: String, cid: String, did: String) {
-        if (integrityToken != null && System.currentTimeMillis() < integrityExp) return
-        val o = JSONObject(ic.raw(token, cid, did))
-        integrityToken = o.optString("token", "")
-        val exp = o.optLong("expiration", 0L)
-        integrityExp =
-            if (exp > 0) exp - 60_000
-            else System.currentTimeMillis() + 3 * 60 * 60 * 1000L
+        val now = System.currentTimeMillis()
+        if (!integrityToken.isNullOrBlank() && now < integrityExp) return
+        if (now < integrityRetryAt) return
+        val res = runCatching { ic.fetchIntegrity(token, cid, did) }.getOrNull()
+        if (res != null && res.ok && !res.token.isNullOrBlank()) {
+            integrityToken = res.token
+            integrityExp = if (res.expirationMs > now) res.expirationMs - 60_000L
+            else now + 3 * 60 * 60 * 1000L
+        } else {
+            integrityToken = null
+            integrityRetryAt = now + 2 * 60 * 1000L
+        }
     }
 }

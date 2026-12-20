@@ -7,13 +7,11 @@ package com.teatv.app.auth
 object TwitchPersistedQueries {
 
     private val hashes = mapOf(
-        // Хэш для операции Follow
-        "FollowButton_FollowUser" to "800e7346bdfbb99d3f547dcb983ae829c62d5d852924ec9d927d3126f5d888db",
+        // Актуальный хэш для операции Follow (проверено 2026-12)
+        "FollowButton_FollowUser" to "800e7346bdf7e5278a3c1d3f21b2b56e2639928f86815677a7126b093b2fdd08",
 
-        // Хэш для операции Unfollow.
-        // ВАЖНО: Если Twitch обновил этот хэш, сервер вернет ошибку "PersistedQueryNotFound"
-        // и в тексте ошибки будет указан ПРАВИЛЬНЫЙ хэш. Мы просто вставим его сюда.
-        "FollowButton_UnfollowUser" to "1b3a3e6e7b6b5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+        // Актуальный хэш для операции Unfollow (проверено 2026-12)
+        "FollowButton_UnfollowUser" to "f7dae976ebf41c755ae2d758546bfd176b4eeb856656098bb40e0a672ca0d880"
     )
 
     fun getHash(operationName: String): String? = hashes[operationName]

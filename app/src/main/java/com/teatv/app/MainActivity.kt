@@ -15,6 +15,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Scaffold
 import com.teatv.app.screens.settings.AccountSettingsScreen
@@ -164,7 +165,10 @@ class MainActivity : ComponentActivity() {
                     vm.closeVod()
                 }
                 Box(modifier = Modifier.fillMaxSize()) {
-                    Scaffold(modifier = Modifier.fillMaxSize()) { _ ->
+                    Scaffold(
+                        modifier = Modifier.fillMaxSize(),
+                        contentWindowInsets = WindowInsets(0)
+                    ) { _ ->
                     when (vm.screen) {
                         Screen.Auth -> AuthScreen(onLoginClick = vm::startLogin)
 

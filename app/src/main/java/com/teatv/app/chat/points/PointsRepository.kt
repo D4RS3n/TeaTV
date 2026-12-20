@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.Dns
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -13,6 +14,8 @@ import okhttp3.dnsoverhttps.DnsOverHttps
 import org.json.JSONObject
 import java.net.InetAddress
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 /** Баллы канала через Twitch GQL: у Helix нет баланса зрителя. */
@@ -26,9 +29,19 @@ object PointsRepository {
 
     private var relayUrl: String? = null
 
-    /** DoH-резолвер: обход DNS-блокировок оператора. */
-    private val doh = DnsOverHttps.Builder()
-        .client(OkHttpClient())
+    private val networkExecutor = Executors.newSingleThreadExecutor()
+    private val networkListeners = CopyOnWriteArrayList<() -> Unit>()
+
+    /** Короткий клиент для bootstrap DoH, чтобы failover при смене сети/VPN не зависал. */
+    private val dohBootstrapClient = OkHttpClient.Builder()
+        .connectTimeout(3, TimeUnit.SECONDS)
+        .readTimeout(3, TimeUnit.SECONDS)
+        .writeTimeout(3, TimeUnit.SECONDS)
+        .build()
+
+    /** Основной DoH-резолвер (Cloudflare): обход DNS-блокировок оператора. */
+    private val cloudflareDoh = DnsOverHttps.Builder()
+        .client(dohBootstrapClient)
         .url("https://cloudflare-dns.com/dns-query".toHttpUrl())
         .bootstrapDnsHosts(
             listOf(
@@ -38,8 +51,37 @@ object PointsRepository {
         )
         .build()
 
+    /** Резервный DoH-резолвер (Google) на случай блокировки 1.1.1.1 под VPN/оператором. */
+    private val googleDoh = DnsOverHttps.Builder()
+        .client(dohBootstrapClient)
+        .url("https://dns.google/dns-query".toHttpUrl())
+        .bootstrapDnsHosts(
+            listOf(
+                InetAddress.getByName("8.8.8.8"),
+                InetAddress.getByName("8.8.4.4")
+            )
+        )
+        .build()
+
+    /** Отказоустойчивый DNS: Cloudflare DoH -> Google DoH -> системный DNS. */
+    private val resilientDns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            runCatching { cloudflareDoh.lookup(hostname) }
+                .getOrNull()
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { return it }
+
+            runCatching { googleDoh.lookup(hostname) }
+                .getOrNull()
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { return it }
+
+            return Dns.SYSTEM.lookup(hostname)
+        }
+    }
+
     private val client = OkHttpClient.Builder()
-        .dns(doh)
+        .dns(resilientDns)
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .build()
@@ -198,6 +240,26 @@ query TeaPoints(${'$'}ch: ID!) {
 
     /** Клиент с DoH для смежных модулей. */
     fun httpClient(): OkHttpClient = client
+
+    /** Сбросить пул сокетов после переключения сети/VPN и уведомить слушателей. */
+    fun onNetworkChanged() {
+        networkExecutor.execute {
+            runCatching { dohBootstrapClient.connectionPool.evictAll() }
+            runCatching { client.connectionPool.evictAll() }
+            Log.d("TeaTV-Net", "Connection pools evicted after network change")
+        }
+        networkListeners.forEach { listener ->
+            runCatching { listener() }
+        }
+    }
+
+    fun addNetworkListener(listener: () -> Unit) {
+        networkListeners.addIfAbsent(listener)
+    }
+
+    fun removeNetworkListener(listener: () -> Unit) {
+        networkListeners.remove(listener)
+    }
 
     /** GQL-пост для смежных модулей (фармер). */
     fun postGqlPublic(body: String, token: String): JSONObject? =

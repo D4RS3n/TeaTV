@@ -1,14 +1,16 @@
 package com.teatv.app.ui.screens.chat
 
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -17,8 +19,6 @@ import androidx.compose.foundation.lazy.grid.LazyGridScope
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -44,7 +44,6 @@ import com.teatv.app.chat.emotes.Emote
 import com.teatv.app.chat.emotes.EmoteBundles
 import com.teatv.app.ui.theme.TeaColors
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun EmotePanel(
     bundles: EmoteBundles,
@@ -53,7 +52,8 @@ fun EmotePanel(
     onKeepOpenChange: (Boolean) -> Unit = {},
     onPick: (Emote) -> Unit,
     onToggleFavorite: (Emote) -> Boolean,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val unlockedUserCodes = remember(bundles.user) {
         bundles.user.map { it.code }.toSet()
@@ -69,14 +69,21 @@ fun EmotePanel(
         }
     }
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        containerColor = TeaColors.ChatBg
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .background(TeaColors.ChatBg)
     ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(TeaColors.Surface)
+        )
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 2.dp),
+                .padding(horizontal = 14.dp, vertical = 2.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -116,8 +123,10 @@ fun EmotePanel(
 
         LazyVerticalGrid(
             columns = GridCells.Fixed(6),
-            contentPadding = PaddingValues(8.dp),
-            modifier = Modifier.heightIn(max = 480.dp)
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
         ) {
             // 1. Избранные смайлики (всегда первее всех остальных. Если нет - не отображать)
             if (bundles.favorite.isNotEmpty()) {

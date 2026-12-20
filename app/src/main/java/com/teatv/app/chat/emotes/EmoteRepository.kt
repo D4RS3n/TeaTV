@@ -1,20 +1,17 @@
 package com.teatv.app.chat.emotes
 
+import com.teatv.app.chat.points.PointsRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
-import java.util.concurrent.TimeUnit
 
-/** Смайлы 7TV и BTTV (без авторизации). */
+/** Смайлы 7TV и BTTV (без авторизации, через DoH-клиент). */
 object EmoteRepository {
 
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
-        .build()
+    private val client: OkHttpClient get() = PointsRepository.httpClient()
 
     suspend fun sevenTvChannel(twitchId: String): List<Emote> = withContext(Dispatchers.IO) {
         try {
